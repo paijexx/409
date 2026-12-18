@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>ДЕЛО № 409-П // ОПЕРАЦИЯ «ТРАНЗИТ»</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+</head>
+<body>
+
+  <!-- ВХОД В ШТАБ -->
+  <div id="lobbyOverlay" class="lobby-overlay">
+    <div class="lobby-card">
+      <div class="stamp-badge">СЛЕДСТВЕННЫЙ КОМИТЕТ РФ // ГРИФ: ДСП // УД № 409-П</div>
+      <h1>Операция «Транзит» — Кооперативный штаб</h1>
+      <p class="lobby-sub">
+        12 марта 2025 года пропала Смирнова Елена Александровна (1997 г.р.). Материалы дела разделены между
+        <strong>Следователем</strong> и <strong>Опером</strong>: ни один из вас не сможет доказать вину в одиночку.
+        Передавайте улики по защищённому каналу, сопоставляйте противоречия и сдайте рапорт в Прокуратуру.
+      </p>
+
+      <div class="role-grid">
+        <div class="role-card selected" data-role="investigator">
+          <h3>СЛЕДОВАТЕЛЬ <span class="role-tag">СО / СК</span></h3>
+          <p>Протоколы допросов, досье фигурантов, вещдоки из коллектора и почтовое письмо с угрозой, заключения ЭКЦ, переписки и осмотр техподвала.</p>
+        </div>
+        <div class="role-card" data-role="operative">
+          <h3>ОПЕР <span class="role-tag">УГРО / УПР. «К»</span></h3>
+          <p>Камеры видеонаблюдения, детализация БС 0418, аудит СКУД и ГЛОНАСС, финансовый чек АЗС №14, наружное наблюдение и тактическая карта промзоны.</p>
+        </div>
+      </div>
+
+      <div class="lobby-row">
+        <div class="field">
+          <label for="roomInput">Общий код комнаты (одинаковый на двух ПК)</label>
+          <input id="roomInput" value="409-TRZ" maxlength="20" placeholder="Например: 409-TRZ" />
+        </div>
+        <button id="enterHqBtn" class="primary" style="height: 39px; padding: 0 24px;">Войти в штаб расследования</button>
+      </div>
+
+      <div class="lobby-hint">
+        <strong>Синхронизация между двумя компьютерами:</strong> работает автоматически через WebRTC (PeerJS) на GitHub Pages — достаточно ввести одинаковый код комнаты и выбрать разные роли. Также работает обмен между двумя вкладками одного браузера и ручной код-пакет на случай жёсткого NAT.
+      </div>
+    </div>
+  </div>
+
+  <!-- ОСНОВНОЙ ИНТЕРФЕЙС -->
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-block">
+        <span class="brand-dot"></span>
+        <span class="brand-title">ДЕЛО № 409-П // ТРАНЗИТ</span>
+        <span id="roleBadge" class="brand-role">СЛЕДОВАТЕЛЬ</span>
+      </div>
+
+      <nav class="nav-tabs">
+        <button class="nav-tab active" data-tab="evidence">Материалы дела</button>
+        <button class="nav-tab" data-tab="board">Доска улик</button>
+        <button class="nav-tab" data-tab="intel">Карта и Логи</button>
+        <button class="nav-tab" data-tab="audio">Аудиоархив</button>
+        <button class="nav-tab" data-tab="report">Сдать рапорт</button>
+      </nav>
+
+      <div class="status-block">
+        <div id="connPill" class="conn-pill waiting"><span class="conn-dot"></span><span id="connText">ОЖИДАНИЕ НАПАРНИКА</span></div>
+        <button id="switchRoleBtn" class="ghost" title="Вернуться в выбор роли и комнаты">Сменить роль</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <main class="main-pane">
+        <!-- 1. МАТЕРИАЛЫ -->
+        <section id="tab-evidence" class="view-section active">
+          <div class="toolbar">
+            <input id="searchInput" placeholder="Поиск по уликам, фамилиям, номерам, времени..." />
+            <div id="filterChips" class="chip-group">
+              <button class="chip active" data-filter="all">Все доступные</button>
+              <button class="chip" data-filter="mine">Мои материалы</button>
+              <button class="chip" data-filter="received">От напарника</button>
+            </div>
+          </div>
+          <div id="evidenceGrid" class="evidence-grid"></div>
+        </section>
+
+        <!-- 2. ДОСКА УЛИК -->
+        <section id="tab-board" class="view-section">
+          <div class="board-header">
+            <div>
+              <strong>Интерактивная доска улик</strong>
+              <span style="color:var(--muted); font-size:12.5px; margin-left:8px;">Перетаскивайте карточки и связывайте их красными нитями (синхронизируется с напарником)</span>
+            </div>
+            <div style="display:flex; gap:8px;">
+              <button id="linkModeBtn" class="amber">Режим нити: ВЫКЛ</button>
+              <button id="clearLinksBtn" class="ghost">Снять нити</button>
+            </div>
+          </div>
+          <div id="boardStage" class="board-stage">
+            <canvas id="boardCanvas"></canvas>
+          </div>
+        </section>
+
+        <!-- 3. КАРТА И ЛОГИ -->
+        <section id="tab-intel" class="view-section">
+          <div class="intel-grid">
+            <div class="intel-box">
+              <div style="display:flex; justify-content:space-between; align-items:center;">
+                <strong>Тактическая карта: Южный Порт / Нагатино</strong>
+                <span style="font-family:var(--font-mono); font-size:11px; color:var(--muted);">12.03.2025</span>
+              </div>
+              <div id="mapCanvas" class="map-canvas"></div>
+              <div class="timeline-bar">
+                <span>ФИЛЬТР ВРЕМЕНИ:</span>
+                <input id="timeSlider" type="range" min="21" max="24" step="0.1" value="24" />
+                <span id="timeLabel">до 24:00</span>
+              </div>
+              <div id="mapDetail" class="map-detail">Нажмите на любую красную точку на карте, чтобы увидеть сводку по объекту и времени.</div>
+            </div>
+
+            <div class="intel-box">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                <strong>Сводный журнал СКУД / Биллинг / АЗС</strong>
+                <input id="logSearch" placeholder="Фильтр..." style="width:160px; padding:5px 9px; font-size:12px;" />
+              </div>
+              <div class="logs-table-wrap">
+                <table class="logs-table">
+                  <thead>
+                    <tr><th>Время</th><th>Система</th><th>Событие</th></tr>
+                  </thead>
+                  <tbody id="logsBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. АУДИОАРХИВ -->
+        <section id="tab-audio" class="view-section">
+          <div style="margin-bottom:14px; color:var(--muted); font-size:13px;">
+            Реальные фонограммы из материалов дела (<code>assets/audio/*.wav</code>) с анализатором сигнала и официальной стенограммой.
+          </div>
+          <div id="audioGrid" class="audio-grid"></div>
+        </section>
+
+        <!-- 5. СДАТЬ РАПОРТ -->
+        <section id="tab-report" class="view-section">
+          <div class="report-wrap">
+            <div class="stamp-badge">ПРОКУРАТУРА // ПРОВЕРКА ДОКАЗАТЕЛЬНОЙ БАЗЫ</div>
+            <h2>Итоговый рапорт по УД № 409-П</h2>
+            <p style="color:var(--muted); font-size:13.5px; line-height:1.5;">
+              Для санкции на задержание должны сойтись все <strong>4 звена обвинения</strong>.
+              При ошибке Прокуратура возвращает дело на доработку, сообщая только число верных пунктов.
+            </p>
+
+            <div class="report-field">
+              <label for="selSuspect">1. Организатор похищений (Фигурант)</label>
+              <select id="selSuspect"></select>
+            </div>
+            <div class="report-field">
+              <label for="selSite">2. Точка удержания потерпевшей</label>
+              <select id="selSite"></select>
+            </div>
+            <div class="report-field">
+              <label for="selCover">3. Схема прикрытия и подставы</label>
+              <select id="selCover"></select>
+            </div>
+            <div class="report-field">
+              <label for="selConflict">4. Ключевое противоречие, разрушившее алиби</label>
+              <select id="selConflict"></select>
+            </div>
+
+            <div style="margin-top:20px; display:flex; align-items:center; gap:14px;">
+              <button id="submitReportBtn" class="primary">Направить рапорт в Прокуратуру</button>
+              <span id="attemptCounter" style="font-family:var(--font-mono); font-size:12px; color:var(--muted);">Попыток: 0</span>
+            </div>
+
+            <div id="reportStatus" class="report-status"></div>
+          </div>
+        </section>
+      </main>
+
+      <!-- ПРАВАЯ ПАНЕЛЬ: РАЦИЯ И ПЕРЕДАЧА -->
+      <aside class="radio-pane">
+        <div class="radio-head">
+          <h3>РАЦИЯ // КАНАЛ 409</h3>
+          <button id="manualSyncBtn" class="ghost" style="font-size:11px; padding:4px 8px;" title="Если WebRTC заблокирован провайдером, можно обменяться кодом вручную">Код-пакет</button>
+        </div>
+        <div id="radioFeed" class="radio-feed"></div>
+        <div class="radio-input-wrap">
+          <div class="radio-row">
+            <input id="chatInput" placeholder="Сообщение напарнику..." />
+            <button id="chatSendBtn" class="primary">→</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- МОДАЛЬНОЕ ОКНО ОСМОТРА УЛИКИ -->
+  <div id="inspectorModal" class="modal-backdrop">
+    <div class="modal-box">
+      <div class="modal-img-pane">
+        <img id="modalImg" src="" alt="Улика" title="Нажмите для увеличения" />
+      </div>
+      <div class="modal-info-pane">
+        <button id="modalCloseBtn" class="ghost modal-close">✕ Закрыть</button>
+        <div id="modalCode" class="ev-meta"></div>
+        <h2 id="modalTitle" style="font-size:19px; line-height:1.3;"></h2>
+        <div id="modalDetails" class="modal-details"></div>
+        <div class="modal-actions">
+          <button id="modalShareBtn" class="primary">Передать напарнику</button>
+          <button id="modalBoardBtn" class="amber">На доску улик</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
