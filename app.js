@@ -1,5 +1,6 @@
 (() => {
   const DATA = window.CASE_DATA;
+  const NTFY_BASE = "https://ntfy.sh";
 
   const state = {
     room: "409-TRZ",
@@ -8,16 +9,17 @@
     search: "",
     sharedByMe: new Set(),
     receivedFromPartner: new Set(),
-    boardCards: [], // { id, x, y }
-    boardLinks: [], // [idA, idB]
+    boardCards: [],
+    boardLinks: [],
     linkMode: false,
     linkFirstId: null,
     activeModalId: null,
     attempts: 0,
-    peer: null,
-    conn: null,
+    sse: null,
     bc: null,
-    reconnectTimer: null
+    seenIds: new Set(),
+    pingTimer: null,
+    lastPartnerSeen: 0
   };
 
   const $ = (id) => document.getElementById(id);
@@ -59,7 +61,11 @@
     });
   });
 
-  // ========== NETWORKING (PeerJS WebRTC + BroadcastChannel) ==========
+  // ========== NETWORKING (HTTPS SSE via ntfy.sh + BroadcastChannel) ==========
+  function getTopic() {
+    return `delo409p_trz_room_${state.room.toLowerCase()}`;
+  }
+
   function setConnStatus(online, text) {
     const pill = $("connPill");
     pill.className = "conn-pill " + (online ? "online" : "waiting");
@@ -68,86 +74,88 @@
 
   function initNetwork() {
     if (state.bc) state.bc.close();
-    if (state.peer) { try { state.peer.destroy(); } catch (_) {} }
-    if (state.reconnectTimer) clearInterval(state.reconnectTimer);
+    if (state.sse) state.sse.close();
+    if (state.pingTimer) clearInterval(state.pingTimer);
 
-    // Local tab sync (for testing in 2 tabs)
+    // Local tab sync (for testing in 2 tabs of same browser)
     state.bc = new BroadcastChannel(`delo409p_${state.room}`);
     state.bc.onmessage = (ev) => {
       if (ev.data && ev.data._sender !== state.role) handleIncoming(ev.data);
     };
 
-    // Cross-PC sync via PeerJS
-    if (typeof Peer === "undefined") {
-      setConnStatus(false, "ОФЛАЙН / ЛОКАЛЬНО");
-      pushRadio("sys", "PeerJS не загрузился — доступен локальный режим и обмен через «Код-пакет».");
-      return;
-    }
-
-    const myPeerId = `delo409p-${state.room.toLowerCase()}-${state.role}`;
-    const targetPeerId = `delo409p-${state.room.toLowerCase()}-${partnerRole()}`;
+    // Cross-PC live HTTPS sync (no WebRTC, no NAT issues)
+    const topic = getTopic();
     setConnStatus(false, "ПОДКЛЮЧЕНИЕ...");
 
-    state.peer = new Peer(myPeerId, { debug: 0 });
+    state.sse = new EventSource(`${NTFY_BASE}/${topic}/sse`);
 
-    state.peer.on("open", () => {
-      setConnStatus(false, `ОЖИДАНИЕ (${roleLabel(partnerRole())})`);
-      pushRadio("sys", `Канал открыт. Комната: ${state.room}. Ждём напарника (${roleLabel(partnerRole())})...`);
-      tryConnectPartner(targetPeerId);
-      state.reconnectTimer = setInterval(() => {
-        if (!state.conn || !state.conn.open) tryConnectPartner(targetPeerId);
-      }, 4500);
-    });
+    state.sse.onopen = () => {
+      setConnStatus(false, `КАНАЛ ОТКРЫТ // ЖДЁМ ${roleLabel(partnerRole())}`);
+      pushRadio("sys", `HTTPS-канал «${state.room}» активен. Отправляю сигнал напарнику (${roleLabel(partnerRole())})...`);
+      sendPacket({ type: "HELLO" });
+    };
 
-    state.peer.on("connection", (incomingConn) => {
-      bindPeerConn(incomingConn);
-    });
+    state.sse.onmessage = (ev) => {
+      try {
+        const envelope = JSON.parse(ev.data);
+        if (envelope.event !== "message" || !envelope.message) return;
+        const payload = JSON.parse(envelope.message);
+        if (!payload || payload._sender === state.role) return;
+        handleIncoming(payload);
+      } catch (_) {}
+    };
 
-    state.peer.on("error", (err) => {
-      if (err.type === "unavailable-id") {
-        setConnStatus(false, "РОЛЬ УЖЕ ЗАНЯТА");
-        pushRadio("sys", "Внимание: в этой комнате уже открыта эта же роль. Выберите другую роль или измените код комнаты.");
+    state.sse.onerror = () => {
+      setConnStatus(false, "ПЕРЕПОДКЛЮЧЕНИЕ...");
+    };
+
+    // Heartbeat check every 10s
+    state.pingTimer = setInterval(() => {
+      sendPacket({ type: "PING" });
+      if (state.lastPartnerSeen && Date.now() - state.lastPartnerSeen > 26000) {
+        setConnStatus(false, `ЖДЁМ ${roleLabel(partnerRole())}`);
       }
-    });
+    }, 10000);
   }
 
-  function tryConnectPartner(targetId) {
-    if (!state.peer || state.peer.destroyed) return;
-    try {
-      const c = state.peer.connect(targetId, { reliable: true });
-      bindPeerConn(c);
-    } catch (_) {}
+  function sendPacket(payload) {
+    const msgId = `${state.role}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const msg = { ...payload, _id: msgId, _sender: state.role, _ts: Date.now() };
+    state.seenIds.add(msgId);
+
+    if (state.bc) {
+      try { state.bc.postMessage(msg); } catch (_) {}
+    }
+
+    fetch(`${NTFY_BASE}/${getTopic()}`, {
+      method: "POST",
+      body: JSON.stringify(msg)
+    }).catch(() => {});
   }
 
-  function bindPeerConn(c) {
-    c.on("open", () => {
-      state.conn = c;
-      setConnStatus(true, `${roleLabel(partnerRole())} В СЕТИ`);
-      pushRadio("sys", `Защищённая связь с напарником (${roleLabel(partnerRole())}) установлена.`);
-      // Sync already shared items & board
+  function handleIncoming(msg) {
+    if (!msg || !msg.type) return;
+    if (msg._id && state.seenIds.has(msg._id)) return;
+    if (msg._id) state.seenIds.add(msg._id);
+
+    const wasOffline = !state.lastPartnerSeen || (Date.now() - state.lastPartnerSeen > 26000);
+    state.lastPartnerSeen = Date.now();
+    setConnStatus(true, `${roleLabel(partnerRole())} В СЕТИ`);
+
+    if (wasOffline) {
+      pushRadio("sys", `Напарник (${roleLabel(partnerRole())}) на связи!`);
+    }
+
+    if (msg.type === "HELLO") {
       sendPacket({
         type: "SYNC_STATE",
         shared: [...state.sharedByMe],
         boardCards: state.boardCards,
         boardLinks: state.boardLinks
       });
-    });
-    c.on("data", (data) => handleIncoming(data));
-    c.on("close", () => {
-      setConnStatus(false, "НАПАРНИК ОТКЛЮЧИЛСЯ");
-      pushRadio("sys", "Связь с напарником прервана. Идёт переподключение...");
-    });
-  }
-
-  function sendPacket(payload) {
-    const msg = { ...payload, _sender: state.role, _ts: Date.now() };
-    if (state.conn && state.conn.open) state.conn.send(msg);
-    if (state.bc) state.bc.postMessage(msg);
-  }
-
-  function handleIncoming(msg) {
-    if (!msg || !msg.type) return;
-    if (msg.type === "CHAT") {
+    } else if (msg.type === "PING") {
+      // Presence already updated above
+    } else if (msg.type === "CHAT") {
       pushRadio("partner", msg.text, roleLabel(msg._sender));
     } else if (msg.type === "SHARE_EVIDENCE") {
       if (!state.receivedFromPartner.has(msg.id)) {
@@ -161,13 +169,19 @@
       state.boardLinks = msg.boardLinks || [];
       renderBoard();
     } else if (msg.type === "SYNC_STATE") {
-      (msg.shared || []).forEach(id => state.receivedFromPartner.add(id));
+      let added = false;
+      (msg.shared || []).forEach(id => {
+        if (!state.receivedFromPartner.has(id)) {
+          state.receivedFromPartner.add(id);
+          added = true;
+        }
+      });
       if (msg.boardCards && msg.boardCards.length > state.boardCards.length) {
         state.boardCards = msg.boardCards;
         state.boardLinks = msg.boardLinks || [];
         renderBoard();
       }
-      renderEvidence();
+      if (added) renderEvidence();
     }
   }
 
@@ -179,7 +193,7 @@
       boardLinks: state.boardLinks
     }))));
     const input = prompt(
-      "РУЧНОЙ ОБМЕН ПАКЕТОМ (если WebRTC заблокирован):\n\n1) Скопируйте ваш код и отправьте напарнику:\n" + outCode + "\n\n2) Или вставьте код от напарника ниже и нажмите ОК:",
+      "РУЧНОЙ ОБМЕН ПАКЕТОМ (запасной вариант):\n\n1) Скопируйте ваш код и отправьте напарнику:\n" + outCode + "\n\n2) Или вставьте код от напарника ниже и нажмите ОК:",
       ""
     );
     if (input && input.trim()) {
@@ -410,7 +424,6 @@
 
       el.addEventListener("dblclick", () => openInspector(card.id));
 
-      // Drag or Link
       let dragging = false, startX = 0, startY = 0, origX = 0, origY = 0;
       el.addEventListener("pointerdown", (e) => {
         if (e.target.closest("button")) return;
@@ -511,7 +524,7 @@
   }
   $("logSearch").addEventListener("input", renderLogs);
 
-  // ========== AUDIO ARCHIVE (Real .wav + Canvas Visualizer) ==========
+  // ========== AUDIO ARCHIVE ==========
   function renderAudio() {
     const grid = $("audioGrid");
     grid.innerHTML = DATA.audio.map(a => `
@@ -581,7 +594,7 @@
     });
   }
 
-  // ========== PROSECUTOR REPORT (SHA-256 + XOR Decrypt) ==========
+  // ========== PROSECUTOR REPORT ==========
   function populateReport() {
     const fill = (id, opts) => {
       $(id).innerHTML = `<option value="">— Выберите вариант —</option>` +
