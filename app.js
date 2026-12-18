@@ -1,6 +1,6 @@
 (() => {
   const DATA = window.CASE_DATA;
-  const NTFY_BASE = "https://ntfy.sh";
+  const MQTT_URL = "wss://broker.emqx.io:8084/mqtt";
 
   const state = {
     room: "409-TRZ",
@@ -15,10 +15,11 @@
     linkFirstId: null,
     activeModalId: null,
     attempts: 0,
-    sse: null,
+    ws: null,
     bc: null,
     seenIds: new Set(),
     pingTimer: null,
+    reconnectTimer: null,
     lastPartnerSeen: 0
   };
 
@@ -61,9 +62,79 @@
     });
   });
 
-  // ========== NETWORKING (HTTPS SSE via ntfy.sh + BroadcastChannel) ==========
+  // ========== MINIMAL ZERO-DEPENDENCY MQTT 3.1.1 OVER WEBSOCKET ==========
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  function encodeVarInt(len) {
+    const out = [];
+    do {
+      let b = len % 128;
+      len = Math.floor(len / 128);
+      if (len > 0) b |= 128;
+      out.push(b);
+    } while (len > 0);
+    return out;
+  }
+
+  function encodeStr(str) {
+    const bytes = enc.encode(str);
+    return [(bytes.length >> 8) & 0xff, bytes.length & 0xff, ...bytes];
+  }
+
+  function mqttConnectPacket(clientId) {
+    const varHeader = [0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x04, 0x02, 0x00, 0x3c];
+    const payload = encodeStr(clientId);
+    const body = [...varHeader, ...payload];
+    return new Uint8Array([0x10, ...encodeVarInt(body.length), ...body]);
+  }
+
+  function mqttSubscribePacket(topic) {
+    const body = [0x00, 0x01, ...encodeStr(topic), 0x00];
+    return new Uint8Array([0x82, ...encodeVarInt(body.length), ...body]);
+  }
+
+  function mqttPublishPacket(topic, text) {
+    const topicBytes = encodeStr(topic);
+    const payloadBytes = enc.encode(text);
+    const len = topicBytes.length + payloadBytes.length;
+    const header = [0x30, ...encodeVarInt(len), ...topicBytes];
+    const out = new Uint8Array(header.length + payloadBytes.length);
+    out.set(header, 0);
+    out.set(payloadBytes, header.length);
+    return out;
+  }
+
+  function parseMqttBuffer(buf, onPublish) {
+    let i = 0;
+    while (i < buf.length) {
+      const type = buf[i] & 0xf0;
+      let mult = 1, remLen = 0, pos = i + 1;
+      let b = 0;
+      do {
+        if (pos >= buf.length) return;
+        b = buf[pos++];
+        remLen += (b & 127) * mult;
+        mult *= 128;
+      } while ((b & 128) !== 0);
+      const next = pos + remLen;
+      if (next > buf.length) return;
+
+      if (type === 0x30) {
+        const qos = (buf[i] & 0x06) >> 1;
+        const tLen = (buf[pos] << 8) | buf[pos + 1];
+        let pStart = pos + 2 + tLen;
+        if (qos > 0) pStart += 2;
+        const msgStr = dec.decode(buf.subarray(pStart, next));
+        onPublish(msgStr);
+      }
+      i = next;
+    }
+  }
+
+  // ========== NETWORKING ==========
   function getTopic() {
-    return `delo409p_trz_room_${state.room.toLowerCase()}`;
+    return `delo409p/trz/room/${state.room.toLowerCase()}`;
   }
 
   function setConnStatus(online, text) {
@@ -74,48 +145,75 @@
 
   function initNetwork() {
     if (state.bc) state.bc.close();
-    if (state.sse) state.sse.close();
+    if (state.ws) { try { state.ws.close(); } catch (_) {} }
     if (state.pingTimer) clearInterval(state.pingTimer);
+    if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
 
-    // Local tab sync (for testing in 2 tabs of same browser)
+    // Local tab sync
     state.bc = new BroadcastChannel(`delo409p_${state.room}`);
     state.bc.onmessage = (ev) => {
       if (ev.data && ev.data._sender !== state.role) handleIncoming(ev.data);
     };
 
-    // Cross-PC live HTTPS sync (no WebRTC, no NAT issues)
-    const topic = getTopic();
+    connectWs();
+  }
+
+  function connectWs() {
+    if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
     setConnStatus(false, "ПОДКЛЮЧЕНИЕ...");
 
-    state.sse = new EventSource(`${NTFY_BASE}/${topic}/sse`);
+    try {
+      const ws = new WebSocket(MQTT_URL, ["mqtt"]);
+      ws.binaryType = "arraybuffer";
+      state.ws = ws;
 
-    state.sse.onopen = () => {
-      setConnStatus(false, `КАНАЛ ОТКРЫТ // ЖДЁМ ${roleLabel(partnerRole())}`);
-      pushRadio("sys", `HTTPS-канал «${state.room}» активен. Отправляю сигнал напарнику (${roleLabel(partnerRole())})...`);
-      sendPacket({ type: "HELLO" });
-    };
+      ws.onopen = () => {
+        const cid = `d409_${state.role}_${Math.random().toString(36).slice(2, 8)}`;
+        ws.send(mqttConnectPacket(cid));
+        setTimeout(() => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          ws.send(mqttSubscribePacket(getTopic()));
+          setConnStatus(false, `КАНАЛ ОТКРЫТ // ЖДЁМ ${roleLabel(partnerRole())}`);
+          pushRadio("sys", `WSS-канал «${state.room}» активен. Ждём напарника (${roleLabel(partnerRole())})...`);
+          sendPacket({ type: "HELLO" });
+        }, 180);
 
-    state.sse.onmessage = (ev) => {
-      try {
-        const envelope = JSON.parse(ev.data);
-        if (envelope.event !== "message" || !envelope.message) return;
-        const payload = JSON.parse(envelope.message);
-        if (!payload || payload._sender === state.role) return;
-        handleIncoming(payload);
-      } catch (_) {}
-    };
+        if (state.pingTimer) clearInterval(state.pingTimer);
+        state.pingTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(new Uint8Array([0xc0, 0x00])); // MQTT PINGREQ
+            sendPacket({ type: "PING" });
+          }
+          if (state.lastPartnerSeen && Date.now() - state.lastPartnerSeen > 28000) {
+            setConnStatus(false, `ЖДЁМ ${roleLabel(partnerRole())}`);
+          }
+        }, 10000);
+      };
 
-    state.sse.onerror = () => {
-      setConnStatus(false, "ПЕРЕПОДКЛЮЧЕНИЕ...");
-    };
+      ws.onmessage = (ev) => {
+        const bytes = new Uint8Array(ev.data);
+        parseMqttBuffer(bytes, (text) => {
+          try {
+            const payload = JSON.parse(text);
+            if (!payload || payload._sender === state.role) return;
+            handleIncoming(payload);
+          } catch (_) {}
+        });
+      };
 
-    // Heartbeat check every 10s
-    state.pingTimer = setInterval(() => {
-      sendPacket({ type: "PING" });
-      if (state.lastPartnerSeen && Date.now() - state.lastPartnerSeen > 26000) {
-        setConnStatus(false, `ЖДЁМ ${roleLabel(partnerRole())}`);
-      }
-    }, 10000);
+      ws.onerror = () => {
+        pushRadio("sys", "Ошибка WSS-канала. Пробую переподключиться...");
+      };
+
+      ws.onclose = () => {
+        setConnStatus(false, "ПЕРЕПОДКЛЮЧЕНИЕ...");
+        if (state.pingTimer) clearInterval(state.pingTimer);
+        state.reconnectTimer = setTimeout(connectWs, 3500);
+      };
+    } catch (err) {
+      setConnStatus(false, "ОШИБКА СЕТИ");
+      pushRadio("sys", `Не удалось открыть канал: ${err.message}`);
+    }
   }
 
   function sendPacket(payload) {
@@ -127,10 +225,11 @@
       try { state.bc.postMessage(msg); } catch (_) {}
     }
 
-    fetch(`${NTFY_BASE}/${getTopic()}`, {
-      method: "POST",
-      body: JSON.stringify(msg)
-    }).catch(() => {});
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      try {
+        state.ws.send(mqttPublishPacket(getTopic(), JSON.stringify(msg)));
+      } catch (_) {}
+    }
   }
 
   function handleIncoming(msg) {
@@ -138,7 +237,7 @@
     if (msg._id && state.seenIds.has(msg._id)) return;
     if (msg._id) state.seenIds.add(msg._id);
 
-    const wasOffline = !state.lastPartnerSeen || (Date.now() - state.lastPartnerSeen > 26000);
+    const wasOffline = !state.lastPartnerSeen || (Date.now() - state.lastPartnerSeen > 28000);
     state.lastPartnerSeen = Date.now();
     setConnStatus(true, `${roleLabel(partnerRole())} В СЕТИ`);
 
@@ -154,7 +253,7 @@
         boardLinks: state.boardLinks
       });
     } else if (msg.type === "PING") {
-      // Presence already updated above
+      // presence updated
     } else if (msg.type === "CHAT") {
       pushRadio("partner", msg.text, roleLabel(msg._sender));
     } else if (msg.type === "SHARE_EVIDENCE") {
